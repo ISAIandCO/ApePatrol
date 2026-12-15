@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { filterAvailableEventFields, SiemApiClient, SiemApiError } from "../src/siem/api/client.js";
 
 describe("SIEM API client", () => {
-  it("matches the MP SIEM JSON request shape and charset", async () => {
+  it("matches the MP SIEM v2 JSON request shape and charset after a missing v3 route", async () => {
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ events: [] }), {
       status: 200,
       headers: { "content-type": "application/json" },
     }));
+    fetchImpl.mockResolvedValueOnce(new Response(null, { status: 404 }));
     const client = new SiemApiClient("https://siem.example", { fetchImpl });
     await client.searchEvents({
       where: "msgid in [1, 4688]",
@@ -15,11 +16,12 @@ describe("SIEM API client", () => {
       timeTo: 200,
     });
 
-    const [, request] = fetchImpl.mock.calls[0];
+    const [url, request] = fetchImpl.mock.calls[1];
+    expect(url.pathname).toBe("/api/events/v2/events");
     expect(request.headers["Content-Type"]).toBe("application/json; charset=utf-8");
     expect(JSON.parse(request.body)).toMatchObject({
       filter: { select: ["uuid", "time"], where: "msgid in [1, 4688]" },
-      groupValues: null,
+      groupValues: [],
       timeFrom: 100,
       timeTo: 200,
     });
@@ -81,7 +83,7 @@ describe("SIEM API client", () => {
     });
 
     await expect(client.searchEvents({ where: "msgid = 1", select: ["uuid"] })).resolves.toEqual({ events: [{ id: 1 }] });
-    expect(xhr.open).toHaveBeenCalledWith("POST", new URL("https://siem.example/api/events/v2/events?limit=1000&offset=0"));
+    expect(xhr.open).toHaveBeenCalledWith("POST", new URL("https://siem.example/api/events/v3/events/?limit=1000&offset=0&noCount=true"));
     expect(xhr.withCredentials).toBe(true);
     expect(xhr.headers["Content-Type"]).toBe("application/json; charset=utf-8");
   });

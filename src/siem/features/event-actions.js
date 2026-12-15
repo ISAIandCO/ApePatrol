@@ -3,6 +3,7 @@ import { mountIocActions } from "@isaiandco/ape-share-core/ioc/ui";
 import { buildEqualityPredicate } from "../../shared/pdql/builder.js";
 import { iocFromField } from "../../shared/ioc.js";
 import { parseSafeExternalUrl, sanitizeFilenamePart } from "../../shared/url.js";
+import { eventSearchScope } from "../api/event-search.js";
 import { filterAvailableEventFields } from "../api/client.js";
 import { buildEventSearchUrl } from "./related-events.js";
 import { aroundTime } from "../../shared/time.js";
@@ -48,16 +49,6 @@ function eventFilename(event) {
   return `siem-event-${suffix || "event"}.json`;
 }
 
-function searchScope(settings) {
-  if (settings.searchScope?.mode === "selected") return {
-    searchType: "selected",
-    searchSources: settings.searchScope.searchSources,
-    localSources: settings.searchScope.localSources,
-    groupIds: settings.searchScope.groupIds,
-  };
-  return settings.searchScope?.mode === "all" ? { searchType: "all" } : {};
-}
-
 async function requestEventJson(client, event, settings) {
   if (!client || !event.uuid) throw new Error("Для API-запроса нужен UUID события");
   let select = Object.keys(event);
@@ -69,13 +60,7 @@ async function requestEventJson(client, event, settings) {
   } catch { /* Visible fields remain a safe fallback. */ }
   select = [...new Set([...select, "uuid", "time"])];
   const query = { where: buildEqualityPredicate("uuid", event.uuid), select, ...aroundTime(event.time, 24 * 60 * 60), limit: 2 };
-  const load = (scope) => client.searchEvents({ ...query, scope });
-  let response;
-  try { response = await load(searchScope(settings)); }
-  catch (error) {
-    if (settings.searchScope?.mode === "default" || !["http", "unsupported", "invalid-response"].includes(error.kind)) throw error;
-    response = await load({});
-  }
+  const response = await client.searchEvents({ ...query, scope: eventSearchScope(settings) });
   const events = Array.isArray(response) ? response : Array.isArray(response?.events) ? response.events : [];
   const match = events.find((item) => String(item?.uuid ?? "") === String(event.uuid));
   if (!match) throw new Error("Событие не найдено через API в выбранной области поиска");
