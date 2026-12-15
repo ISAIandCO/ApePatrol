@@ -9,6 +9,7 @@ import { createWorkspaceSiemFetch } from "../content/siem-transport.js";
 import { requestAiCompletion } from "../shared/ai-request.js";
 
 const FORCE_KEY = "apepatrol.processGraph.forceSettings.v1";
+let searchClient;
 mountWorkspace(document, {
   filenamePrefix: "apepatrol", workspaceToJson, workspaceToMarkdown, downloadText, requestAiCompletion,
   buildInvestigationGraph, describeInvestigationEvent,
@@ -29,7 +30,12 @@ mountWorkspace(document, {
     await browser.runtime.sendMessage({ type: "tabs:open", url });
   },
   async searchEntities(workspace, selected, { mode, period, limit }) {
-    const client = new SiemApiClient(workspace.siemOrigin, { fetchImpl: createWorkspaceSiemFetch({ workspaceId: workspace.id, origin: workspace.siemOrigin }), xhrFactory: null });
+    const { id: workspaceId, siemOrigin: origin } = workspace;
+    if (searchClient?.workspaceId !== workspaceId || searchClient?.origin !== origin) {
+      const fetchImpl = createWorkspaceSiemFetch({ workspaceId, origin });
+      searchClient = { workspaceId, origin, client: new SiemApiClient(origin, { fetchImpl, xhrFactory: null }) };
+    }
+    const { client } = searchClient;
     const metadata = await client.getEventMetadata();
     const available = new Set((metadata?.fields ?? []).filter(field => field.filterable === true).map(field => field.name));
     const searchable = selected.map(node => ({ ...node, queryFields: node.queryFields.filter(field => available.has(field)) })).filter(node => node.queryFields.length);

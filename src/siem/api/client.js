@@ -1,3 +1,5 @@
+import { eventSearchRequest } from "./event-search.js";
+
 export class SiemApiError extends Error {
   constructor(kind, message, details = {}) {
     super(message);
@@ -10,7 +12,10 @@ export class SiemApiError extends Error {
 }
 
 const DEFAULT_TIMEOUT = 15000;
+const PAGE_TOKEN_TTL = 60_000;
+const MAX_PENDING_PAGES = 8;
 const READ_ONLY_POST_PATHS = [
+  "/api/events/v3/events/",
   "/api/events/v2/events",
   "/api/events/v2/events/count_distinct_field_values",
   "/api/assets_temporal_readmodel/v1/assets_grid",
@@ -29,18 +34,31 @@ function errorDetail(text, type = "") {
   return /[<>]/.test(text) ? "" : text.replace(/\s+/g, " ").slice(0, 240);
 }
 
-async function responseErrorDetail(response) {
-  let text;
-  try { text = (await response.text()).trim(); } catch { return ""; }
-  return errorDetail(text, response.headers.get("content-type") ?? "");
+function httpError(method, path, status, text, type) {
+  let kind = status === 401 ? "unauthorized" : status === 403 ? "forbidden" : status === 404 ? "unsupported" : "http";
+  if (status === 400 && type.includes("json")) {
+    try {
+      const body = JSON.parse(text);
+      if ((body?.error?.code ?? body?.code) === "UnsupportedApiVersion") kind = "unsupported";
+    } catch { /* An unstructured 400 is a request error. */ }
+  }
+  const detail = errorDetail(text, type);
+  return new SiemApiError(kind, `${method} ${path} failed with HTTP ${status}${detail ? `: ${detail}` : ""}`, { status, path });
 }
 
-function apiTime(value) {
-  if (value === undefined || value === null) return value;
-  if (typeof value === "number") return value;
-  const timestamp = Date.parse(value);
-  if (!Number.isFinite(timestamp)) throw new TypeError("Invalid SIEM event search time range");
-  return Math.floor(timestamp / 1000);
+function validateEventPage(page, path) {
+  const errors = page?.errors;
+  if (errors && (typeof errors !== "object" || Object.keys(errors).length)) {
+    const first = Array.isArray(errors) ? errors[0] : errors;
+    const message = typeof first === "string" ? first : first?.message ?? first?.code;
+    const detail = typeof message === "string" ? errorDetail(message) : "";
+    throw new SiemApiError("query", `MP SIEM reported event search errors${detail ? `: ${detail}` : ""}`, { path });
+  }
+  const events = Array.isArray(page) ? page : page?.events;
+  if (!Array.isArray(events) || events.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
+    throw new SiemApiError("invalid-response", `${path} returned an invalid event page`, { path });
+  }
+  return events;
 }
 
 export function filterAvailableEventFields(metadata, requested) {
@@ -72,9 +90,10 @@ export class SiemApiClient {
 
   clearCache() {
     this.cache.clear();
+    this.eventApi = undefined;
   }
 
-  requestWithXhr(path, { method, body, signal, timeout }) {
+  requestWithXhr(path, { method, body, signal, timeout, url }) {
     return new Promise((resolve, reject) => {
       const xhr = this.xhrFactory();
       const abort = () => xhr.abort();
@@ -82,16 +101,14 @@ export class SiemApiClient {
         signal?.removeEventListener("abort", abort);
         callback(value);
       };
-      xhr.open(method, new URL(path, this.origin));
+      xhr.open(method, url);
       xhr.withCredentials = true;
       xhr.timeout = timeout;
       xhr.setRequestHeader("Accept", "application/json");
       if (body !== undefined) xhr.setRequestHeader("Content-Type", "application/json; charset=utf-8");
       xhr.onload = () => {
         if (xhr.status < 200 || xhr.status >= 300) {
-          const kind = xhr.status === 401 ? "unauthorized" : xhr.status === 403 ? "forbidden" : xhr.status === 404 ? "unsupported" : "http";
-          const detail = errorDetail(xhr.responseText, xhr.getResponseHeader("content-type") ?? "");
-          finish(reject, new SiemApiError(kind, `${method} ${path} failed with HTTP ${xhr.status}${detail ? `: ${detail}` : ""}`, { status: xhr.status, path }));
+          finish(reject, httpError(method, path, xhr.status, xhr.responseText, xhr.getResponseHeader("content-type") ?? ""));
           return;
         }
         if (xhr.status === 204) {
@@ -118,13 +135,17 @@ export class SiemApiClient {
     });
   }
 
-  async request(path, { method = "GET", body, signal, timeout = this.timeout } = {}) {
+  async request(path, { method = "GET", body, signal, timeout = this.timeout, pageToken } = {}) {
+    if (signal?.aborted) throw new SiemApiError("cancelled", `${method} ${path} was cancelled`, { path });
+    // Keep the optional search token out of diagnostic paths.
+    const url = new URL(path, this.origin);
+    if (pageToken) url.searchParams.set("token", pageToken);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), timeout);
     const abort = () => controller.abort(signal.reason);
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      const response = await this.fetchImpl(new URL(path, this.origin), {
+      const response = await this.fetchImpl(url, {
         method,
         credentials: "include",
         headers: body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json; charset=utf-8" },
@@ -132,9 +153,8 @@ export class SiemApiClient {
         signal: controller.signal,
       });
       if (!response.ok) {
-        const kind = response.status === 401 ? "unauthorized" : response.status === 403 ? "forbidden" : response.status === 404 ? "unsupported" : "http";
-        const detail = await responseErrorDetail(response);
-        throw new SiemApiError(kind, `${method} ${path} failed with HTTP ${response.status}${detail ? `: ${detail}` : ""}`, { status: response.status, path });
+        const text = await response.text().catch(() => "");
+        throw httpError(method, path, response.status, text, response.headers.get("content-type") ?? "");
       }
       if (response.status === 204) return null;
       const type = response.headers.get("content-type") ?? "";
@@ -155,7 +175,7 @@ export class SiemApiClient {
       if (this.xhrFactory && canRetryWithXhr(method, path)) {
         clearTimeout(timer);
         signal?.removeEventListener("abort", abort);
-        return this.requestWithXhr(path, { method, body, signal, timeout });
+        return this.requestWithXhr(path, { method, body, signal, timeout, url });
       }
       const detail = typeof error?.message === "string" ? `: ${error.message}` : "";
       throw new SiemApiError("network", `${method} ${path} failed${detail}`, { path, cause: error });
@@ -177,26 +197,51 @@ export class SiemApiClient {
     return this.cached("eventMetadata", 30 * 60_000, () => this.request("/api/events/v2/events_metadata", options));
   }
 
-  searchEvents({ where, select, timeFrom, timeTo, limit = 1000, offset = 0, order = "ascending", orderBy, scope = {}, signal }) {
-    const filter = {
-      select: [...new Set(select)],
-      where,
-      orderBy: orderBy ?? [{ field: "time", sortOrder: order }],
-      groupBy: [],
-      aggregateBy: [],
-      distributeBy: [],
-      top: null,
-      aliases: {},
+  async searchEvents(query) {
+    // The graph starts broad and focused searches together. Share only the
+    // version decision, never another query's page, error or cancellation.
+    const state = this.eventApi ??= { pages: new Map() };
+    while (state.pending) await state.pending;
+    if (state.version) return this.searchEventPage(query, state);
+    const first = this.searchEventPage(query, state);
+    state.pending = first.then(() => {}, () => {});
+    try { return await first; }
+    finally { delete state.pending; }
+  }
+
+  async searchEventPage(query, state) {
+    const preferred = state.version ?? 3;
+    let continuing = false;
+    const load = async version => {
+      const { path, body, limit, offset } = eventSearchRequest(version, query);
+      // A token is only an optimisation for the next page of this exact query.
+      const key = version === 3 ? JSON.stringify(body) : null;
+      const next = state.pages.get(key);
+      const pageToken = next && next.offset === offset && next.expires > Date.now() ? next.token : undefined;
+      continuing = Boolean(pageToken);
+      state.pages.delete(key);
+      const page = await this.request(path, { method: "POST", body, signal: query.signal, pageToken });
+      if (query.signal?.aborted) throw new SiemApiError("cancelled", "Event search was cancelled", { path });
+      const events = validateEventPage(page, path);
+      if (version === 2) state.pages.clear();
+      if (version === 3 && events.length === limit && typeof page.token === "string" && page.token) {
+        if (state.pages.size >= MAX_PENDING_PAGES) state.pages.delete(state.pages.keys().next().value);
+        state.pages.set(key, { token: page.token, offset: offset + events.length, expires: Date.now() + PAGE_TOKEN_TTL });
+      }
+      state.version = version;
+      return page;
     };
-    const body = { filter, groupValues: null, timeFrom: apiTime(timeFrom), timeTo: apiTime(timeTo) };
-    for (const key of ["searchType", "searchSources", "localSources", "groupIds"]) {
-      if (scope[key] !== undefined && scope[key] !== null) body[key] = scope[key];
+    try {
+      return await load(preferred);
+    } catch (error) {
+      if (query.signal?.aborted) throw new SiemApiError("cancelled", "Event search was cancelled", { cause: error });
+      // BadRequest also covers bad PDQL, unavailable fields and invalid ranges.
+      // A missing continuation may refer to an expired token, not the route.
+      if (continuing && [404, 410].includes(error.status)) throw error;
+      if (error.kind !== "unsupported" && ![405, 410, 501].includes(error.status)) throw error;
+      if (state.version === preferred) delete state.version;
+      return load(preferred === 3 ? 2 : 3);
     }
-    return this.request(`/api/events/v2/events?limit=${Math.max(1, Math.min(limit, 10000))}&offset=${Math.max(0, offset)}`, {
-      method: "POST",
-      body,
-      signal,
-    });
   }
 
   countDistinctEventFields({ where, fields, timeFrom, timeTo, top = null, signal }) {

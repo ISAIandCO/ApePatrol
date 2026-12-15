@@ -9,7 +9,7 @@ const version = packageJson.version;
 const failures = [];
 
 if (packageLock.version !== version || packageLock.packages?.[""]?.version !== version) failures.push("package-lock version differs from package.json");
-if (manifest.version !== version || manifest.version_name !== `${version} (target: MP SIEM 27.3)`) failures.push("built manifest version differs from package.json");
+if (manifest.version !== version || manifest.version_name !== `${version} (MP SIEM Events v3/v2)`) failures.push("built manifest version differs from package.json");
 if (process.env.GITHUB_REF_TYPE === "tag" && process.env.GITHUB_REF_NAME !== `v${version}`) failures.push(`tag ${process.env.GITHUB_REF_NAME} differs from v${version}`);
 if (process.env.GITHUB_SHA) {
   const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();

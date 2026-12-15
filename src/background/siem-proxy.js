@@ -11,6 +11,7 @@ const ROUTES = [
   ["GET", /^\/api\/v3\/events\/filters\/[^/]+$/],
   ["GET", /^\/api\/assets_temporal_readmodel\/v1\/assets_grid\/data$/],
   ["GET", /^\/api\/edr\/v1\/agents\/[^/]+\/discovery$/],
+  ["POST", /^\/api\/events\/v3\/events\/$/],
   ["POST", /^\/api\/events\/v2\/events$/],
   ["POST", /^\/api\/events\/v2\/events\/count_distinct_field_values$/],
   ["POST", /^\/api\/assets_temporal_readmodel\/v1\/assets_grid$/],

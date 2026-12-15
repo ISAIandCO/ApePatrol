@@ -1,6 +1,7 @@
 import { createLogger } from "../shared/logger.js";
 import { normalizeSettings, SYNC_STORAGE_KEY } from "../shared/settings.js";
 import { filterAvailableEventFields, SiemApiClient } from "../siem/api/client.js";
+import { eventSearchScope } from "../siem/api/event-search.js";
 import { detectCapabilities } from "../siem/api/capabilities.js";
 import { SiemDomController } from "../siem/dom/controller.js";
 import { SiemDomAdapter } from "../siem/dom/r27_3.js";
@@ -95,14 +96,7 @@ async function initialize() {
         }
         case "siem:incident-context": {
           if (!settings.features.incidentContext) return { ok: false, error: "Incident context is disabled", kind: "feature-unavailable" };
-          const request = (scope) => resolveIncidentContext(client, event, { scope });
-          let incident;
-          try {
-            incident = await request(processScope(settings));
-          } catch (error) {
-            if (settings.searchScope.mode === "default" || !["http", "unsupported", "invalid-response"].includes(error.kind)) throw error;
-            incident = await request({});
-          }
+          const incident = await resolveIncidentContext(client, event, { scope: eventSearchScope(settings) });
           return { ok: true, incident };
         }
         case "siem:ai-related":
@@ -143,7 +137,7 @@ async function initialize() {
         }
         case "siem:process:operations": {
           if (!settings.features.processTree) return { ok: false, error: "Process graph is disabled" };
-          return { ok: true, page: await searchMpOperations(message.input, { client, profiles: settings.operationProfiles, scope: processScope(settings) }) };
+          return { ok: true, page: await searchMpOperations(message.input, { client, profiles: settings.operationProfiles, scope: eventSearchScope(settings) }) };
         }
         case "siem:process:cancel": {
           const controller = processQueries.get(String(message.requestId ?? ""));
@@ -219,14 +213,9 @@ async function fetchAiRelatedEvents(client, event, settings, input = {}) {
   let select;
   try { select = filterAvailableEventFields(await client.getEventMetadata(), AI_RELATED_FIELDS); }
   catch { select = AI_RELATED_FIELDS; }
-  const request = (scope) => client.searchEvents({ where: action.where, select, ...aroundTime(event.time, TIME_PRESETS[range]), limit, scope });
-  let response;
-  try {
-    response = await request(processScope(settings));
-  } catch (error) {
-    if (settings.searchScope.mode === "default" || !["http", "unsupported", "invalid-response"].includes(error.kind)) throw error;
-    response = await request({});
-  }
+  const response = await client.searchEvents({
+    where: action.where, select, ...aroundTime(event.time, TIME_PRESETS[range]), limit, scope: eventSearchScope(settings),
+  });
   const events = (Array.isArray(response) ? response : Array.isArray(response?.events) ? response.events : []).slice(0, limit);
   return { relation, range, label: action.label, where: action.where, events, truncated: events.length >= limit };
 }
@@ -240,12 +229,7 @@ function processWorkflow(client, settings) {
       const where = intent.kind === "processes" ? buildProcessSearchPredicate(intent.host)
         : buildProcessRelationPredicate(intent.events, intent.direction);
       const select = await processFields(client);
-      const request = scope => client.searchEvents({ ...query, where, select, scope });
-      try { return await request(processScope(settings)); }
-      catch (error) {
-        if (settings.searchScope.mode === "default" || !["http", "unsupported", "invalid-response"].includes(error.kind)) throw error;
-        return request({});
-      }
+      return client.searchEvents({ ...query, where, select, scope: eventSearchScope(settings) });
     },
   }, settings);
 }
@@ -258,15 +242,6 @@ async function expandProcessContext(client, event, settings, message, signal) {
 }
 async function expandProcessNode(client, event, settings, message, signal) {
   return { ...(await processWorkflow(client, settings).expandNode(event, message, signal)), operationProfiles: migrateMpOperationProfiles(settings.operationProfiles).profiles };
-}
-
-function processScope(settings) {
-  return settings.searchScope.mode === "selected" ? {
-    searchType: "selected",
-    searchSources: settings.searchScope.searchSources,
-    localSources: settings.searchScope.localSources,
-    groupIds: settings.searchScope.groupIds,
-  } : settings.searchScope.mode === "all" ? { searchType: "all" } : {};
 }
 
 async function processFields(client) {
