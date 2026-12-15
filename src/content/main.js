@@ -17,22 +17,14 @@ import { buildEventSearchUrl, buildRelatedEventActions, resolveAiRelatedRequest,
 import { TableListTools } from "../siem/features/table-list-tools.js";
 import { buildRuleIntelligence } from "../siem/features/rule-intelligence.js";
 import { createProcessWorkflow } from "@isaiandco/ape-share-core/graph/workflow";
-import { buildProcessRelationPredicate, buildProcessSearchPredicate, normalizeProcessEvent } from "../siem/process/graph.js";
+import { searchProcessPage } from "../siem/process/search.js";
+import { normalizeProcessEvent } from "../siem/process/graph.js";
 import { createSiemBackgroundFetch } from "./siem-transport.js";
 import { domSettingsFingerprint, settingsImpact } from "./settings-runtime.js";
 import { ERROR_CODES, normalizeError } from "../shared/errors.js";
 import { aroundTime } from "../shared/time.js";
 
 import { searchMpOperations, migrateMpOperationProfiles } from "../siem/process/operations.js";
-const PROCESS_FIELDS = [
-  "uuid", "time", "msgid", "event_src.host", "object.id", "object.name",
-  "event_src.product", "event_src.os", "object.process.fullpath", "subject.process.fullpath",
-  "object.process.id", "object.process.parent.id", "object.process.guid", "object.process.parent.guid",
-  "subject.process.id", "subject.process.parent.id", "subject.process.guid", "subject.process.parent.guid",
-  "object.process.name", "object.process.parent.name", "object.process.cmdline", "subject.process.name", "subject.process.cmdline",
-  "object.process.path", "subject.process.path", "subject.account.name", "object.account.name",
-  "object.account.session_id", "correlation_name",
-];
 const AI_RELATED_FIELDS = [
   "uuid", "time", "msgid", "event_src.host", "event_src.title", "event_src.category", "category", "severity",
   "correlation_name", "subject.account.name", "object.account.name", "src.ip", "dst.ip", "object.process.name",
@@ -210,10 +202,12 @@ async function initialize() {
 
 async function fetchAiRelatedEvents(client, event, settings, input = {}) {
   const { relation, range, limit, action } = resolveAiRelatedRequest(event, input);
-  let select;
-  try { select = filterAvailableEventFields(await client.getEventMetadata(), AI_RELATED_FIELDS); }
-  catch { select = AI_RELATED_FIELDS; }
+  const metadata = await client.getEventMetadata().catch(() => null);
+  const select = filterAvailableEventFields(metadata, AI_RELATED_FIELDS);
+  const nativeFields = AI_RELATED_FIELDS.filter(field => !["category", "severity"].includes(field));
+  nativeFields.push("category.generic", "importance");
   const response = await client.searchEvents({
+    v3: { select: filterAvailableEventFields(metadata, metadata?.fields?.length ? [...nativeFields, "category", "severity"] : nativeFields) },
     where: action.where, select, ...aroundTime(event.time, TIME_PRESETS[range]), limit, scope: eventSearchScope(settings),
   });
   const events = (Array.isArray(response) ? response : Array.isArray(response?.events) ? response.events : []).slice(0, limit);
@@ -224,13 +218,7 @@ function processWorkflow(client, settings) {
   return createProcessWorkflow({
     origin: client.origin,
     normalize: normalizeProcessEvent,
-    async searchPage(query) {
-      const intent = query.where;
-      const where = intent.kind === "processes" ? buildProcessSearchPredicate(intent.host)
-        : buildProcessRelationPredicate(intent.events, intent.direction);
-      const select = await processFields(client);
-      return client.searchEvents({ ...query, where, select, scope: eventSearchScope(settings) });
-    },
+    searchPage: query => searchProcessPage(client, query, settings),
   }, settings);
 }
 
@@ -243,14 +231,5 @@ async function expandProcessContext(client, event, settings, message, signal) {
 async function expandProcessNode(client, event, settings, message, signal) {
   return { ...(await processWorkflow(client, settings).expandNode(event, message, signal)), operationProfiles: migrateMpOperationProfiles(settings.operationProfiles).profiles };
 }
-
-async function processFields(client) {
-  try {
-    return filterAvailableEventFields(await client.getEventMetadata(), PROCESS_FIELDS);
-  } catch {
-    return PROCESS_FIELDS;
-  }
-}
-
 
 initialize().catch((error) => console.warn(`[ApePatrol] initialization failed: ${error.message}`));

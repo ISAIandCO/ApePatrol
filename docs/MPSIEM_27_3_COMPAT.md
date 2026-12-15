@@ -2,18 +2,20 @@
 
 The DOM adapter uses 27.3 fixtures. Event search follows the API available at the configured origin, independently of the UI version. On 27.6.40521 the native UI was observed using v3. A generic v2 HTTP 400 does not establish that v2 was removed or identify which field was rejected.
 
-## Event search in 3.4.30
+## Event search in 3.4.31
 
 The first real search uses v3. No probe or count request is sent. A missing route (404, 405, 410, 501) or an explicit JSON code `UnsupportedApiVersion` on 400 allows one attempt with the other contract. The code check is defensive and has only been simulated. A 404 or 410 for a continuation token can mean it expired and does not trigger a switch. Plain BadRequest, invalid PDQL, authentication, rate limiting, network failures, timeouts and malformed pages do not trigger version selection. The client remembers the version after a valid page and forgets it on cache reset or reload. Concurrent initial searches share the decision.
 
 | Property | v3 | v2 |
 |---|---|---|
-| POST | `/api/events/v3/events/` | `/api/events/v2/events` |
+| POST | `/api/events/v3/events` | `/api/events/v2/events` |
 | JSON filter | `filter(normalized = true) \| select(time, event_src.host) \| sort(time asc)` | object with `where`, `select`, `orderBy` and empty grouping options |
 | Time | `timeFrom`, `timeTo` in Unix seconds | same |
-| Query | `limit`, `offset`, `noCount=true`, optional next-page `token` | `limit`, `offset` |
+| Query | `offset`, `limit`, `noCount=true`, optional next-page `token` | `limit`, `offset` |
 | Response | `events`, possible `errors`, `token`, `totalCount` | `events` |
 | Authentication | Firefox session, credentialed background XHR | same |
+
+The 27.6.40521 browser capture confirms the slashless POST, query order, `x-request-initiator: siem`, JSON content type and a string pipeline ending in `sort(time desc)`. Tests use a shortened projection and synthetic values. The graph retains its own time window and ascending order. Standard process IDs and msgid use quoted text on v3. Without metadata, the graph omits `event_src.os` and `event_src.product`, absent from the capture. A capture of a successful request alone cannot identify which difference triggered HTTP 400.
 
 The v3 token is optional. Only a full page can seed the next offset for an identical body. The client keeps up to eight continuations in memory and ignores tokens older than one minute. Counts can be absent, so the existing ApeShareCore graph pager stops at a short page or its configured bounds. Both versions still accept a legacy array. Invalid event rows and nonempty errors are surfaced.
 
@@ -21,6 +23,7 @@ The adapter forwards the existing search scope fields on both paths. No fallback
 
 ### Contract references and live checks
 
+- [PT field types](https://help.ptsecurity.com/en-US/projects/siem/8.2/help/2203906443), [quoted Windows msgid example](https://github.com/Security-Experts-Community/mp-events-monitor/blob/2bc2facb0fbef32b500534804610a6a41894e9d3/tests/test_events_diagnostics.py#L67-L68), [Core error envelope in filter validation](https://github.com/GenRockeR/mpsiemlib/blob/a0d9ac2ff9a1c7e503039a6ea41ae3ed605604fc/mpsiemlib/modules/Filters.py#L618-L684). These are supporting examples, not a guarantee of how every event-search installation validates filters.
 - [mpsiemlib 1.7.0 for 26.0–27.6.x](https://github.com/GenRockeR/mpsiemlib/blob/v1.7.0/CHANGELOG.md), [both POST bodies and pagination](https://github.com/GenRockeR/mpsiemlib/blob/v1.7.0/mpsiemlib/modules/EventsAPI.py#L206-L400), [SDK test examples](https://github.com/GenRockeR/mpsiemlib/blob/v1.7.0/tests/unit_events_api.py#L100-L151).
 - [PDQL filter and sort stages](https://github.com/sb0rka/ir/blob/0520934bf5d3679869913d10ebafaaec32cacd43/apps/gateway/internal/adapters/proxy/maxpatrol/correlations.go), [v3 response example from a later installation](https://github.com/wowcrise54/iris-web-utmn/blob/46b5d81630a967b183fad608b3443c80da5382c4/docs/maxpatrol-api-28-research.md).
 - [Positive Technologies 27.6 release announcement](https://ptsecurity.com/about/news/maxpatrol-siem-27-6-improved-analytical-tools-and-double-acceleration-of-maxpatrol-bad/) describes product changes without specifying a v2 shutdown.
@@ -32,7 +35,7 @@ The extension tests use synthetic responses. On a live instance, compare the sam
 | Method | Path | Feature | Access | Fallback |
 |---|---|---|---|---|
 | GET | `/api/events/v2/events_metadata` | taxonomy/capability | read | feature hidden |
-| POST | `/api/events/v3/events/?limit=&offset=&noCount=true` | event/process search | read | v2 on unavailable route |
+| POST | `/api/events/v3/events?offset=&limit=&noCount=true` | event/process search | read | v2 on unavailable route |
 | POST | `/api/events/v2/events?limit=&offset=` | legacy event/process search | read | v3 on unavailable route |
 | POST | `/api/events/v2/events/count_distinct_field_values` | grouped investigation | read | feature hidden |
 | GET | `/api/tenants/v2/menu` | registered apps/KB/EDR hints | read | no app link |

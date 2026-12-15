@@ -32,6 +32,17 @@ describe("incident context", () => {
     }));
   });
 
+  it("omits incident_id from v3 if the active schema lacks that field", async () => {
+    const client = {
+      getEventMetadata: async () => ({ fields: [{ name: "uuid" }, { name: "correlation_name" }] }),
+      searchEvents: vi.fn().mockResolvedValue({ events: [] }),
+    };
+    await resolveIncidentContext(client, { uuid: "example", time: "2026-09-01T08:32:35Z" });
+    expect(client.searchEvents.mock.calls[0][0].v3).toEqual({
+      where: 'uuid = "example"', select: ["uuid", "time", "correlation_name"],
+    });
+  });
+
   it("does not query the API when incident_id is visible", async () => {
     const client = { searchEvents: vi.fn() };
     await expect(resolveIncidentContext(client, { uuid: "event-1", incident_id: "INC-1" })).resolves.toMatchObject({ incidentId: "INC-1", source: "event-card" });

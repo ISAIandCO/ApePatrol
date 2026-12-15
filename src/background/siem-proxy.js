@@ -1,3 +1,5 @@
+import { siemRequestHeaders } from "../siem/api/request-headers.js";
+
 const DEFAULT_TIMEOUT = 30000;
 const MAX_REQUEST_BYTES = 5 * 1024 * 1024;
 
@@ -11,7 +13,7 @@ const ROUTES = [
   ["GET", /^\/api\/v3\/events\/filters\/[^/]+$/],
   ["GET", /^\/api\/assets_temporal_readmodel\/v1\/assets_grid\/data$/],
   ["GET", /^\/api\/edr\/v1\/agents\/[^/]+\/discovery$/],
-  ["POST", /^\/api\/events\/v3\/events\/$/],
+  ["POST", /^\/api\/events\/v3\/events$/],
   ["POST", /^\/api\/events\/v2\/events$/],
   ["POST", /^\/api\/events\/v2\/events\/count_distinct_field_values$/],
   ["POST", /^\/api\/assets_temporal_readmodel\/v1\/assets_grid$/],
@@ -48,8 +50,7 @@ function requestWithXhr(url, { method, body, timeout, xhrFactory }) {
     xhr.open(method, url.href);
     xhr.withCredentials = true;
     xhr.timeout = timeout;
-    xhr.setRequestHeader("Accept", "application/json");
-    if (body !== undefined) xhr.setRequestHeader("Content-Type", "application/json; charset=utf-8");
+    for (const [name, value] of Object.entries(siemRequestHeaders(url, method, body))) xhr.setRequestHeader(name, value);
     xhr.onload = () => {
       if (xhr.responseURL && new URL(xhr.responseURL).origin !== url.origin) {
         reject(new Error("SIEM API redirected outside the configured origin"));
@@ -105,9 +106,7 @@ async function proxyRequest(origin, request, resolver, { fetchImpl, xhrFactory, 
       method,
       credentials: "include",
       redirect: "error",
-      headers: body === undefined
-        ? { Accept: "application/json" }
-        : { Accept: "application/json", "Content-Type": "application/json; charset=utf-8" },
+      headers: siemRequestHeaders(url, method, body),
       body,
       signal: controller.signal,
     });

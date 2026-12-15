@@ -18,6 +18,7 @@ describe("SIEM API client", () => {
 
     const [url, request] = fetchImpl.mock.calls[1];
     expect(url.pathname).toBe("/api/events/v2/events");
+    expect(request.headers["x-request-initiator"]).toBeUndefined();
     expect(request.headers["Content-Type"]).toBe("application/json; charset=utf-8");
     expect(JSON.parse(request.body)).toMatchObject({
       filter: { select: ["uuid", "time"], where: "msgid in [1, 4688]" },
@@ -83,9 +84,10 @@ describe("SIEM API client", () => {
     });
 
     await expect(client.searchEvents({ where: "msgid = 1", select: ["uuid"] })).resolves.toEqual({ events: [{ id: 1 }] });
-    expect(xhr.open).toHaveBeenCalledWith("POST", new URL("https://siem.example/api/events/v3/events/?limit=1000&offset=0&noCount=true"));
+    expect(xhr.open).toHaveBeenCalledWith("POST", new URL("https://siem.example/api/events/v3/events?offset=0&limit=1000&noCount=true"));
     expect(xhr.withCredentials).toBe(true);
-    expect(xhr.headers["Content-Type"]).toBe("application/json; charset=utf-8");
+    expect(xhr.headers["Content-Type"]).toBe("application/json");
+    expect(xhr.headers["x-request-initiator"]).toBe("siem");
   });
 
 });

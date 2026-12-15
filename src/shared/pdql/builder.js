@@ -20,3 +20,11 @@ export function orPredicates(...predicates) {
   if (!valid.length) return "";
   return valid.map((value) => `(${value})`).join(" or ");
 }
+
+// Native v3 uses double-quoted strings even for numeric-looking event IDs.
+export function buildTextMatch(field, values) {
+  validatePdqlField(field);
+  if (!values.length) throw new TypeError("PDQL text match requires values");
+  const matches = values.map(value => `${field} = ${JSON.stringify(String(value))}`);
+  return matches.length === 1 ? matches[0] : orPredicates(matches);
+}

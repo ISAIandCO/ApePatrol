@@ -13,14 +13,15 @@ describe('MP operation adapter', () => {
     const requests = [];
     const client = new SiemApiClient('https://siem.example', { fetchImpl: async (url, request) => {
       if (String(url).includes('events_metadata')) return new Response(JSON.stringify(metadata), { status: 200, headers: { 'content-type': 'application/json' } });
-      if (version === 2 && url.pathname === '/api/events/v3/events/') return new Response(null, { status: 404 });
+      if (version === 2 && url.pathname === '/api/events/v3/events') return new Response(null, { status: 404 });
       requests.push({ url: String(url), body: JSON.parse(request.body) });
       return new Response(JSON.stringify({ events: Array.from({ length: 25 }, (_, i) => event(i)) }), { status: 200, headers: { 'content-type': 'application/json' } });
     } });
     const options = { client, profiles: [profile] };
     const first = await searchMpOperations({ process, category: 'files' }, options);
     await searchMpOperations({ process, category: 'files', cursor: first.cursor }, options);
-    expect(requests[0].url).toContain('limit=25&offset=0'); expect(requests[1].url).toContain('offset=25');
+    expect(requests[0].url).toContain(version === 3 ? 'offset=0&limit=25' : 'limit=25&offset=0');
+    expect(requests[1].url).toContain('offset=25');
     expect(requests).toHaveLength(2);
     expect(requests[0].body).toEqual(requests[1].body);
     const { filter } = requests[0].body;
@@ -30,7 +31,8 @@ describe('MP operation adapter', () => {
       expect(filter).toMatch(/\| sort\(time asc, uuid asc\)$/);
     }
     const predicate = version === 2 ? filter.where : filter;
-    expect(predicate).toContain('subject.process.id = 42');
+    expect(predicate).toContain(version === 3 ? 'subject.process.id = "42"' : 'subject.process.id = 42');
+    expect(predicate).toContain(version === 3 ? 'msgid = "11"' : 'msgid in [11, 2, 15, 23, 26]');
     expect(predicate).toContain('correlation_name = null');
     expect(requests[0].body.timeFrom).toBe(from / 1000);
     expect(first.facts[0].label).toBe('/example/file');
@@ -91,7 +93,7 @@ it('uses the live schema before POST and avoids the BadRequest caused by unavail
   expect(requests).toHaveLength(1);
   expect(requests[0].filter).not.toContain('object.fullpath');
   expect(requests[0].filter).not.toContain('subject.process.guid');
-  expect(requests[0].filter).toContain('subject.process.id = 42');
+  expect(requests[0].filter).toContain('subject.process.id = "42"');
   expect(result.facts[0].label).toBe('/example · file');
   expect(result.warning).toContain('PID');
 });
@@ -120,7 +122,7 @@ it('Security defaults enable without missing classifier errors and untouched old
   expect(migrateMpOperationProfiles([]).profiles).toEqual([]);
 });
 
-it('serializes numeric Windows msgid like the existing graph and preserves named/custom IDs', async () => {
+it.each([2, 3])('serializes Windows, named and custom IDs for API v%i', async version => {
   for (const [field, values, expected] of [
     ['msgid', '11, 2', 'msgid in [11, 2]'],
     ['msgid', '4663', 'msgid in [4663]'],
@@ -131,12 +133,14 @@ it('serializes numeric Windows msgid like the existing graph and preserves named
     const requests = [];
     const client = new SiemApiClient('https://siem.example', { fetchImpl: async (url, request) => {
       if (String(url).includes('events_metadata')) return new Response(JSON.stringify(metadata), { headers: { 'content-type': 'application/json' } });
+      if (version === 2 && url.pathname === '/api/events/v3/events') return new Response(null, { status: 404 });
       const body = JSON.parse(request.body); requests.push(body);
       if (/msgid in \['\d/.test(body.filter)) return new Response('BadRequest', { status: 400 });
       return new Response(JSON.stringify({ events: [{ ...event(1), [field]: values.split(',')[0].trim() }] }), { headers: { 'content-type': 'application/json' } });
     } });
     const result = await searchMpOperations({ process, category: 'files' }, { client, profiles: [{ ...profile, eventField: field, eventValues: values }] });
-    expect(requests[0].filter).toContain(expected);
+    if (version === 2) expect(requests[0].filter.where).toContain(expected);
+    else for (const id of values.split(', ')) expect(requests[0].filter).toContain(`${field} = "${id}"`);
     expect(result.facts).toHaveLength(1);
   }
 });
