@@ -2,7 +2,7 @@
 
 The DOM adapter uses 27.3 fixtures. Event search follows the API available at the configured origin, independently of the UI version. On 27.6.40521 the native UI was observed using v3. A generic v2 HTTP 400 does not establish that v2 was removed or identify which field was rejected.
 
-## Event search in 3.4.29
+## Event search in 3.4.30
 
 The first real search uses v3. No probe or count request is sent. A missing route (404, 405, 410, 501) or an explicit JSON code `UnsupportedApiVersion` on 400 allows one attempt with the other contract. The code check is defensive and has only been simulated. A 404 or 410 for a continuation token can mean it expired and does not trigger a switch. Plain BadRequest, invalid PDQL, authentication, rate limiting, network failures, timeouts and malformed pages do not trigger version selection. The client remembers the version after a valid page and forgets it on cache reset or reload. Concurrent initial searches share the decision.
 
