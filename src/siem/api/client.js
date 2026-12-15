@@ -1,3 +1,4 @@
+import { EVENTS_V3_PATH, siemRequestHeaders } from "./request-headers.js";
 import { eventSearchRequest } from "./event-search.js";
 
 export class SiemApiError extends Error {
@@ -15,43 +16,52 @@ const DEFAULT_TIMEOUT = 15000;
 const PAGE_TOKEN_TTL = 60_000;
 const MAX_PENDING_PAGES = 8;
 const READ_ONLY_POST_PATHS = [
-  "/api/events/v3/events/",
+  EVENTS_V3_PATH,
   "/api/events/v2/events",
   "/api/events/v2/events/count_distinct_field_values",
   "/api/assets_temporal_readmodel/v1/assets_grid",
 ];
 
-function errorDetail(text, type = "") {
-  text = String(text ?? "").trim();
-  if (!text) return "";
-  if (type.includes("json")) {
-    try {
-      const body = JSON.parse(text);
-      const detail = body?.message ?? body?.error?.message ?? body?.error ?? body?.detail ?? body?.title;
-      if (typeof detail === "string") return detail.replace(/\s+/g, " ").slice(0, 240);
-    } catch { /* Fall through to safe plain text. */ }
+function concise(value) {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 240) : "";
+}
+
+// Core may put only "BadRequest" in message and the PDQL cause in errors[].error.
+// Never stringify arbitrary response properties (query text, tokens or events).
+function errorDetail(body) {
+  if (typeof body === "string") return /[<>]/.test(body) ? "" : concise(body);
+  const errors = Array.isArray(body?.errors) ? body.errors : [body?.errors];
+  const details = [];
+  for (const item of errors) {
+    const error = item?.error ?? item;
+    const type = concise(error?.type) || concise(error?.code);
+    const message = concise(error?.message) || concise(error);
+    const field = concise(error?.field);
+    const position = Number.isSafeInteger(error?.startIndex) ? `startIndex=${error.startIndex}` : "";
+    const detail = [type, message, field, position].filter(Boolean).join(" · ");
+    if (detail) details.push(detail);
+    if (details.length === 3) break;
   }
-  return /[<>]/.test(text) ? "" : text.replace(/\s+/g, " ").slice(0, 240);
+  return details.join(" / ").slice(0, 600) || concise(body?.error?.message) || concise(body?.detail)
+    || concise(body?.message) || concise(body?.error) || concise(body?.title) || concise(body?.code);
 }
 
 function httpError(method, path, status, text, type) {
   let kind = status === 401 ? "unauthorized" : status === 403 ? "forbidden" : status === 404 ? "unsupported" : "http";
-  if (status === 400 && type.includes("json")) {
-    try {
-      const body = JSON.parse(text);
-      if ((body?.error?.code ?? body?.code) === "UnsupportedApiVersion") kind = "unsupported";
-    } catch { /* An unstructured 400 is a request error. */ }
+  let body = String(text ?? "").trim();
+  if (type.includes("json") || body.startsWith("{")) {
+    try { body = JSON.parse(body); }
+    catch { if (body.startsWith("{") || body.startsWith("[")) body = ""; }
   }
-  const detail = errorDetail(text, type);
+  if (status === 400 && (body?.error?.code ?? body?.code) === "UnsupportedApiVersion") kind = "unsupported";
+  const detail = errorDetail(body);
   return new SiemApiError(kind, `${method} ${path} failed with HTTP ${status}${detail ? `: ${detail}` : ""}`, { status, path });
 }
 
 function validateEventPage(page, path) {
   const errors = page?.errors;
   if (errors && (typeof errors !== "object" || Object.keys(errors).length)) {
-    const first = Array.isArray(errors) ? errors[0] : errors;
-    const message = typeof first === "string" ? first : first?.message ?? first?.code;
-    const detail = typeof message === "string" ? errorDetail(message) : "";
+    const detail = errorDetail(page);
     throw new SiemApiError("query", `MP SIEM reported event search errors${detail ? `: ${detail}` : ""}`, { path });
   }
   const events = Array.isArray(page) ? page : page?.events;
@@ -62,8 +72,8 @@ function validateEventPage(page, path) {
 }
 
 export function filterAvailableEventFields(metadata, requested) {
-  if (!Array.isArray(metadata?.fields)) return [...new Set(requested)];
-  const available = new Set(metadata.fields.filter((field) => field?.filterable === true).map((field) => field.name));
+  if (!Array.isArray(metadata?.fields) || !metadata.fields.length) return [...new Set(requested)];
+  const available = new Set(metadata.fields.filter((field) => field?.filterable !== false && field?.name).map((field) => field.name));
   const selected = [...new Set(requested)].filter((field) => available.has(field) || field === "time" || field === "subevents");
   return selected.length ? selected : [...new Set(requested)];
 }
@@ -91,6 +101,7 @@ export class SiemApiClient {
   clearCache() {
     this.cache.clear();
     this.eventApi = undefined;
+    this.pendingMetadata = undefined;
   }
 
   requestWithXhr(path, { method, body, signal, timeout, url }) {
@@ -104,8 +115,7 @@ export class SiemApiClient {
       xhr.open(method, url);
       xhr.withCredentials = true;
       xhr.timeout = timeout;
-      xhr.setRequestHeader("Accept", "application/json");
-      if (body !== undefined) xhr.setRequestHeader("Content-Type", "application/json; charset=utf-8");
+      for (const [name, value] of Object.entries(siemRequestHeaders(url, method, body))) xhr.setRequestHeader(name, value);
       xhr.onload = () => {
         if (xhr.status < 200 || xhr.status >= 300) {
           finish(reject, httpError(method, path, xhr.status, xhr.responseText, xhr.getResponseHeader("content-type") ?? ""));
@@ -148,7 +158,7 @@ export class SiemApiClient {
       const response = await this.fetchImpl(url, {
         method,
         credentials: "include",
-        headers: body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json; charset=utf-8" },
+        headers: siemRequestHeaders(url, method, body),
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
@@ -194,7 +204,15 @@ export class SiemApiClient {
   }
 
   getEventMetadata(options) {
-    return this.cached("eventMetadata", 30 * 60_000, () => this.request("/api/events/v2/events_metadata", options));
+    // Broad and focused graph reads start together. Keep cancellable requests independent.
+    if (!options?.signal && this.pendingMetadata) return this.pendingMetadata;
+    const load = this.cached("eventMetadata", 30 * 60_000, () => this.request("/api/events/v2/events_metadata", options));
+    if (options?.signal) return load;
+    const pending = load.finally(() => {
+      if (this.pendingMetadata === pending) this.pendingMetadata = undefined;
+    });
+    this.pendingMetadata = pending;
+    return pending;
   }
 
   async searchEvents(query) {

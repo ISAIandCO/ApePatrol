@@ -1,12 +1,17 @@
 import { buildProcessGraph as build, findSourceProcessNodeId as find } from "@isaiandco/ape-share-core/graph/process-model";
 export { selectProcessNeighborhood, selectDirectProcessRelatives, orderProcessTree } from "@isaiandco/ape-share-core/graph/process-model";
-import { andPredicates, buildEqualityPredicate, buildInPredicate, orPredicates } from "../../shared/pdql/builder.js";
+import { andPredicates, buildEqualityPredicate, buildInPredicate, buildTextMatch, orPredicates } from "../../shared/pdql/builder.js";
 import { parseSiemTime } from "../../shared/time.js";
 
 const first = (event, names) => names.map((name) => event?.[name]).find((value) => value !== undefined && value !== null && value !== "");
 const asTime = (event) => parseSiemTime(event?.time)?.valueOf() ?? 0;
 
-export function buildProcessSearchPredicate(host) {
+export function buildProcessSearchPredicate(host, version = 2) {
+  if (version === 3) return andPredicates(
+    buildTextMatch("event_src.host", [host]),
+    buildTextMatch("msgid", ["1", "4688", "execve"]),
+    "correlation_name = null",
+  );
   return andPredicates(
     buildEqualityPredicate("event_src.host", host),
     orPredicates("msgid in [1, 4688]", "msgid = 'execve'"),
@@ -19,7 +24,7 @@ function processIdValue(field, value) {
   return field.endsWith(".id") && Number.isSafeInteger(numeric) && String(numeric) === String(value) ? numeric : value;
 }
 
-export function buildProcessRelationPredicate(input, direction = "both") {
+export function buildProcessRelationPredicate(input, direction = "both", version = 2) {
   if (!["parents", "children", "both", "siblings"].includes(direction)) throw new TypeError("Unknown process relation direction");
   const events = (Array.isArray(input) ? input : [input]).filter((event) => event && typeof event === "object");
   const host = events[0]?.["event_src.host"];
@@ -28,7 +33,7 @@ export function buildProcessRelationPredicate(input, direction = "both") {
   const add = (field, value) => {
     if (value === undefined || value === null || value === "") return;
     const values = valuesByField.get(field) ?? new Map();
-    const normalized = processIdValue(field, value);
+    const normalized = version === 3 ? String(value) : processIdValue(field, value);
     values.set(`${typeof normalized}:${normalized}`, normalized);
     valuesByField.set(field, values);
   };
@@ -49,9 +54,10 @@ export function buildProcessRelationPredicate(input, direction = "both") {
   }
   const predicates = [...valuesByField].map(([field, values]) => {
     const list = [...values.values()];
+    if (version === 3) return buildTextMatch(field, list);
     return list.length === 1 ? buildEqualityPredicate(field, list[0]) : buildInPredicate(field, list);
   });
-  const broad = buildProcessSearchPredicate(host);
+  const broad = buildProcessSearchPredicate(host, version);
   return predicates.length ? andPredicates(broad, orPredicates(predicates)) : broad;
 }
 

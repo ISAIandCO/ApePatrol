@@ -2,7 +2,7 @@ import { AUDIT_OPERATION_RECIPES } from '@isaiandco/ape-share-core/settings/oper
 import { detectEventPlatform } from "@isaiandco/ape-share-core/filters/platform";
 import { searchOperationPage, pidTextValues } from '@isaiandco/ape-share-core/graph/operation-search';
 import { migrateOperationProfiles } from '@isaiandco/ape-share-core/settings/operation-profiles';
-import { andPredicates, orPredicates, buildEqualityPredicate, buildInPredicate } from '../../shared/pdql/builder.js';
+import { andPredicates, orPredicates, buildEqualityPredicate, buildInPredicate, buildTextMatch } from '../../shared/pdql/builder.js';
 import { normalizeProcessEvent } from './graph.js';
 import { parseSiemTime } from '../../shared/time.js';
 const SYSMON_OPERATION_PROFILES = [
@@ -77,7 +77,7 @@ export function resolveOperationProfiles(profiles, metadata) {
     return result;
   });
 }
-// Match buildProcessSearchPredicate: Windows msgid literals are numbers, while
+// Legacy v2 expects numeric Windows IDs in this adapter, while
 // named audit IDs remain strings. Do not coerce arbitrary configured fields.
 export function buildOperationInPredicate(field, values) {
   if (field !== 'msgid') return buildInPredicate(field, values);
@@ -89,19 +89,42 @@ export function buildOperationInPredicate(field, values) {
   const predicates = [numeric, named].filter(group => group.length).map(group => buildInPredicate(field, group));
   return predicates.length === 1 ? predicates[0] : orPredicates(predicates);
 }
+// Keep the shared pager's selection and cursor logic. Render the same
+// constraints in each dialect before the API version is known.
+const operationDialect = {
+  equal: (field, value) => ({ legacy: buildEqualityPredicate(field, value), native: buildTextMatch(field, [value]) }),
+  in: (field, values) => ({ legacy: buildOperationInPredicate(field, values), native: buildTextMatch(field, values) }),
+  and: parts => ({
+    where: andPredicates(parts.map(part => part.legacy)),
+    v3: { where: andPredicates(parts.map(part => part.native)) },
+  }),
+  factual: { legacy: 'correlation_name = null', native: 'correlation_name = null' },
+  guid(field, value) {
+    const variants = [...new Set([value, value.toUpperCase(), `{${value}}`, `{${value.toUpperCase()}}`])];
+    return { legacy: orPredicates(variants.map(guid => buildEqualityPredicate(field, guid))), native: buildTextMatch(field, variants) };
+  },
+  pid(field, value, format) {
+    if (format === 'text') {
+      const match = buildInPredicate(field, pidTextValues(value));
+      return { legacy: match, native: match };
+    }
+    const pid = /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : value;
+    const legacy = buildEqualityPredicate(field, pid);
+    const standard = /^(object|subject)\.process\.(parent\.)?id$/.test(field) || field === 'object.id';
+    return { legacy, native: standard ? buildTextMatch(field, [value]) : legacy };
+  },
+};
+
 export async function searchMpOperations(input, { client, profiles: saved, scope = {} }) {
   let profiles = migrateMpOperationProfiles(saved).profiles.filter(profile => profile.enabled && profile.platform === input.process.platform && profile.category === input.category);
   if (profiles.length) profiles = resolveOperationProfiles(profiles, await client.getEventMetadata());
   return searchOperationPage({ ...input, profiles,
-    dialect: { equal: buildEqualityPredicate, in: buildOperationInPredicate, and: values => andPredicates(values),
-      factual: 'correlation_name = null',
-      guid: (field, value) => orPredicates([...new Set([value, value.toUpperCase(), `{${value}}`, `{${value.toUpperCase()}}`])].map(guid => buildEqualityPredicate(field, guid))),
-      pid: (field, value, format) => format === 'text' ? buildInPredicate(field, pidTextValues(value)) : buildEqualityPredicate(field, /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : value) },
+    dialect: operationDialect,
     isFact: event => !event.correlation_name,
     read: (event, field) => event[field] ?? '', parseTime: value => parseSiemTime(value)?.valueOf() ?? NaN,
     async fetch({ where, profile, offset, limit, from, to }) {
       const select = [...new Set(['correlation_name', ...['sourceField', 'eventField', 'operationField', 'host', 'pid', 'guid', 'target', 'targetPort', 'targetPid', 'protocol', 'action', 'outcome', 'targetDetail', 'recordId', 'time'].map(key => profile[key]).filter(Boolean)])];
-      const query = { where, select, offset, limit, timeFrom: new Date(from).toISOString(), timeTo: new Date(to).toISOString(), scope,
+      const query = { ...where, select, offset, limit, timeFrom: new Date(from).toISOString(), timeTo: new Date(to).toISOString(), scope,
         orderBy: [{ field: profile.time, sortOrder: 'ascending' }, { field: profile.recordId, sortOrder: 'ascending' }] };
       let response;
       try { response = await client.searchEvents(query); }
@@ -109,7 +132,9 @@ export async function searchMpOperations(input, { client, profiles: saved, scope
         if (error.status === 400) {
           // Local error card only: no headers, cookies, tokens or raw events.
           // Keep every constraint and the cursor; do not retry a broader query.
-          error.message += `\nПрофиль: ${profile.name || profile.id}\nПараметры отклонённого запроса операций:\n${JSON.stringify(query, null, 2)}`;
+          const { v3, ...rejected } = query;
+          if (error.path?.startsWith('/api/events/v3/')) rejected.where = v3.where;
+          error.message += `\nПрофиль: ${profile.name || profile.id}\nПараметры отклонённого запроса операций:\n${JSON.stringify(rejected, null, 2)}`;
         }
         throw error;
       }

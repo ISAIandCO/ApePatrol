@@ -1,3 +1,4 @@
+import { EVENTS_V3_PATH } from "./request-headers.js";
 import { validatePdqlField } from "../../shared/pdql/escape.js";
 
 function apiTime(value) {
@@ -28,26 +29,31 @@ function pipeline(where, fields, orderBy) {
 }
 
 export function eventSearchRequest(version, {
-  where, select, timeFrom, timeTo, limit = 1000, offset = 0, order = "ascending", orderBy, scope = {},
+  where, select, v3, timeFrom, timeTo, limit = 1000, offset = 0, order = "ascending", orderBy, scope = {},
 }) {
+  // Only adapter-generated predicates have a second representation. Never
+  // rewrite a user's PDQL or carry a v3 override into the legacy request.
+  if (version === 3) {
+    where = v3?.where ?? where;
+    select = v3?.select ?? select;
+  }
   const fields = [...new Set(select)];
   const sorting = orderBy ?? [{ field: "time", sortOrder: order }];
   limit = Math.max(1, Math.min(Math.trunc(limit), 10000));
   offset = Math.max(0, Math.trunc(offset));
   if (!Number.isSafeInteger(limit) || !Number.isSafeInteger(offset)) throw new TypeError("Invalid event page");
-  const page = `limit=${limit}&offset=${offset}`;
   const body = { timeFrom: apiTime(timeFrom), timeTo: apiTime(timeTo) };
   for (const key of ["searchType", "searchSources", "localSources", "groupIds"]) {
     if (scope[key] !== undefined && scope[key] !== null) body[key] = scope[key];
   }
   if (version === 3) {
     body.filter = pipeline(where, fields, sorting);
-    return { path: `/api/events/v3/events/?${page}&noCount=true`, body, limit, offset };
+    return { path: `${EVENTS_V3_PATH}?offset=${offset}&limit=${limit}&noCount=true`, body, limit, offset };
   }
   body.filter = {
     select: fields, where, orderBy: sorting,
     groupBy: [], aggregateBy: [], distributeBy: [], top: null, aliases: { groupBy: {} },
   };
   body.groupValues = [];
-  return { path: `/api/events/v2/events?${page}`, body, limit, offset };
+  return { path: `/api/events/v2/events?limit=${limit}&offset=${offset}`, body, limit, offset };
 }

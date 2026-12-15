@@ -1,4 +1,4 @@
-import { buildEqualityPredicate } from "../../shared/pdql/builder.js";
+import { buildEqualityPredicate, buildTextMatch } from "../../shared/pdql/builder.js";
 import { aroundTime } from "../../shared/time.js";
 
 const INCIDENT_FIELDS = ["uuid", "time", "correlation_name", "correlation_type", "incident_id"];
@@ -21,7 +21,12 @@ export function buildIncidentContext(event = {}, source = "event-card") {
 export async function resolveIncidentContext(client, event, { scope = {} } = {}) {
   const visible = buildIncidentContext(event);
   if (visible.incidentId || !visible.eventUuid) return visible;
+  const metadata = await client.getEventMetadata?.().catch(() => null);
+  const hasFields = Array.isArray(metadata?.fields) && metadata.fields.length;
+  const nativeFields = hasFields ? INCIDENT_FIELDS.filter(name => name === "time" ||
+    metadata.fields.some(field => field?.name === name)) : INCIDENT_FIELDS;
   const response = await client.searchEvents({
+    v3: { where: buildTextMatch("uuid", [visible.eventUuid]), select: nativeFields },
     where: buildEqualityPredicate("uuid", visible.eventUuid),
     select: INCIDENT_FIELDS,
     ...aroundTime(event.time, 300),
