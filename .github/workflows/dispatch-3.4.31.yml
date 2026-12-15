@@ -1,0 +1,20 @@
+name: Dispatch ApePatrol 3.4.31
+on:
+  push:
+    branches: [ops/dispatch-apepatrol-3.4.31]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  dispatch:
+    if: github.repository == 'ISAIandCO/ApePatrol' && github.event.before == '98c90420f78c4c3dcc934a2f9becb932860257cd' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Request the existing signed release from the verified main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/ISAIandCO/ApePatrol/commits/main --jq .sha)" = "98c90420f78c4c3dcc934a2f9becb932860257cd"
+          gh workflow run release-github.yml --repo ISAIandCO/ApePatrol --ref main
